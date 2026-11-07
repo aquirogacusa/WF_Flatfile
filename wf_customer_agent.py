@@ -154,10 +154,13 @@ def send_transformation_email(subject, body):
 
 def is_flatfile_empty(df):
     # El archivo se considera vacío si no tiene filas o si ninguna fila trae dato en la llave Auth
+    # (se aceptan tanto NaN como cadenas vacías, pues la entrada Excel se normaliza a texto)
     if df.empty:
         return True
     if "Auth" in df.columns:
-        return df["Auth"].notna().sum() == 0
+        auth = df["Auth"]
+        has_value = auth.notna() & (auth.astype(str).str.strip() != "")
+        return has_value.sum() == 0
     return False
 
 # ===== COLUMNA URL DEL PDF: DESHABILITADA TEMPORALMENTE =====
@@ -1428,6 +1431,66 @@ def write_flatfile_csv(df, csv_path, layout, encoding="utf-8"):
     else:
         df.to_csv(csv_path, index=False, quoting=1) # quoting=1 (QUOTE_ALL)
 
+def _flatfile_excel_cell(value):
+    # Normaliza una celda del Excel de SAP BO a texto plano (como la leía el CSV):
+    # vacíos -> "", fechas -> MM/DD/YYYY, flotantes enteros -> sin ".0".
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except Exception:
+        pass
+    if isinstance(value, (datetime, pd.Timestamp)):
+        return value.strftime("%m/%d/%Y")
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+def read_flatfile_excel(xlsx_path):
+    # Lee el FlatFile en formato Excel (SAP BO) y devuelve un DataFrame de texto
+    # con las mismas columnas del CSV (Payer Code, Auth, ...). Devuelve None si
+    # no se identifica la fila de encabezados (debe contener "Auth").
+    last_error = None
+    raw = None
+    for attempt in range(3):
+        for engine in (None, "openpyxl", "xlrd"):
+            try:
+                read_kwargs = {} if engine is None else {"engine": engine}
+                raw = pd.read_excel(xlsx_path, header=None, dtype=object, **read_kwargs)
+                break
+            except Exception as e:
+                last_error = e
+        if raw is not None:
+            break
+        time.sleep(3)
+    if raw is None:
+        logger.error(f"No se pudo leer el Excel de entrada {xlsx_path}: {last_error}")
+        return None
+
+    header_idx = None
+    for idx in range(min(len(raw), 20)):
+        values = [str(v).strip() if pd.notna(v) else "" for v in raw.iloc[idx]]
+        if "Auth" in values:
+            header_idx = idx
+            break
+    if header_idx is None:
+        logger.error(f"No se encontró la columna 'Auth' en las primeras filas de {xlsx_path}.")
+        return None
+
+    header = [str(v).strip() if pd.notna(v) else "" for v in raw.iloc[header_idx]]
+    data = raw.iloc[header_idx + 1:].copy()
+    data.columns = list(range(len(header)))
+    df = pd.DataFrame(
+        [[_flatfile_excel_cell(v) for v in row] for row in data.itertuples(index=False, name=None)],
+        columns=header,
+    )
+    # Eliminar filas totalmente vacías y columnas sin encabezado
+    df = df.loc[:, [c for c in df.columns if str(c).strip() != ""]]
+    df = df[(df.astype(str) != "").any(axis=1)].reset_index(drop=True)
+    logger.info(f"Excel de entrada leído: {len(df)} filas de información.")
+    return df
+
 def _detect_sap_columns_without_header(raw, required_columns):
     # El export "Spreadsheet" de SAP GUI 8 no incluye la fila de encabezados: solo datos.
     # Se detectan las columnas por su contenido, usando como pista el layout conocido
@@ -1590,6 +1653,40 @@ def sync_sap_files_for_transform(base_path, target_folder):
         except Exception as e:
             logger.warning(f"[TRANSFORM] No se pudo copiar {src} a {dst}: {e}")
 
+def cleanup_data_path(base_path, keep_path):
+    # Al final del proceso exitoso, DATA_PATH debe quedar solo con el ZIP de salida:
+    # se eliminan los Customers_SAP*.xlsx (ya copiados a SOURCE_FOLDER) y restos.
+    # Si SOURCE_FOLDER == DATA_PATH no se borran (son los mismos archivos).
+    if get_transformation_folder(base_path) == base_path:
+        logger.info("SOURCE_FOLDER coincide con DATA_PATH: no se eliminan archivos intermedios.")
+        return
+    candidates = set()
+    for env_key, default in (
+        ("CUSTOMER_MERGE_BASE_FILE_NAME", "Customers_SAP.xlsx"),
+        ("CUSTOMER_MERGE_Z5_FILE_NAME", "Customers_SAP_Z5.xlsx"),
+    ):
+        candidates.add(os.getenv(env_key, default).strip() or default)
+    candidates.update({
+        "Customers_SAP.xlsx", "Customers_SAP.xls",
+        "Customers_SAP.xlsx.previo",
+        "Customers_SAP_Z5.xlsx", "Customers_SAP_Z5.xls",
+        "Customers_SAP_Z5.xlsx.previo",
+        "FlatFile.csv",
+    })
+    keep_abs = os.path.abspath(keep_path)
+    for name in sorted(candidates):
+        if not name:
+            continue
+        path = os.path.join(base_path, name)
+        if os.path.abspath(path) == keep_abs:
+            continue
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                logger.info(f"Archivo intermedio eliminado de DATA_PATH: {name}")
+        except Exception as e:
+            logger.warning(f"No se pudo eliminar {path}: {e}")
+
 def run_customers_master_merge(base_path):
     # Genera el "Maestro Clientes" combinando Customers_SAP.xlsx + Customers_SAP_Z5.xlsx.
     # Delega en el agente de C:\AIWorkspace\Customers Master Data; un fallo aqui NO
@@ -1738,6 +1835,10 @@ def process_wells_fargo_files(base_path):
     # 1.2 Upload EasyRoute: filtrado del Maestro Clientes por vendedores DSD
     run_easyroute_upload(base_path)
     
+    input_xlsx_filename = os.getenv(
+        "INPUT_XLSX_FILENAME",
+        "Wells Fargo Bill File Original.xlsx",
+    )
     input_zip_filename = os.getenv(
         "INPUT_ZIP_FILENAME",
         "Wells Fargo Bill File Original.zip",
@@ -1748,70 +1849,104 @@ def process_wells_fargo_files(base_path):
     )
     sap_filename = "Customers_SAP.xlsx"
     csv_filename = "FlatFile.csv"
-    
+
+    input_xlsx_path = os.path.join(base_path, input_xlsx_filename)
     input_zip_path = os.path.join(base_path, input_zip_filename)
     output_zip_path = os.path.join(base_path, output_zip_filename)
     sap_path = resolve_sap_excel_path(base_path, sap_filename)
     temp_csv_path = os.path.join(base_path, csv_filename)
-    
-    # 2. Descomprimir el archivo zip
-    logger.info(f"Descomprimiendo {input_zip_path}...")
-    if not os.path.exists(input_zip_path):
-        notify_failure("lectura del archivo de entrada", f"No se encontró el archivo {input_zip_path}")
+
+    # 2. Leer el archivo de entrada de SAP BO.
+    #    Fuente principal: Excel suelto en DATA_PATH (el job de SAP BO ya no genera CSV).
+    #    Respaldo temporal: el ZIP anterior con FlatFile.csv dentro (periodo de transición).
+    df_csv = None
+    csv_layout, csv_encoding = "comma", "utf-8"
+    input_source = None
+    input_desc = ""
+    if os.path.isfile(input_xlsx_path):
+        logger.info(f"Leyendo archivo de entrada Excel: {input_xlsx_path}...")
+        input_source = "xlsx"
+        input_desc = input_xlsx_filename
+        df_csv = read_flatfile_excel(input_xlsx_path)
+        if df_csv is None:
+            notify_failure(
+                "lectura del archivo de entrada",
+                f"No fue posible leer el archivo {input_xlsx_path}: no se identificó "
+                f"la fila de encabezados con la columna 'Auth'.",
+            )
+            return False
+    elif os.path.isfile(input_zip_path):
+        logger.info(f"Respaldo: descomprimiendo {input_zip_path}...")
+        input_source = "zip"
+        input_desc = f"{input_zip_filename} -> {csv_filename}"
+        try:
+            with zipfile.ZipFile(input_zip_path, 'r') as zip_ref:
+                if csv_filename not in zip_ref.namelist():
+                    notify_failure("lectura del archivo de entrada", f"El archivo {input_zip_filename} no contiene {csv_filename}")
+                    return False
+                zip_ref.extract(csv_filename, path=base_path)
+        except zipfile.BadZipFile:
+            notify_failure("lectura del archivo de entrada", f"El archivo {input_zip_path} no es un ZIP válido o está corrupto.")
+            return False
+
+        # Leer CSV. Puede venir en UTF-8 o Windows-1252, y en dos formatos:
+        #  - CSV estándar separado por comas
+        #  - Formato de SAP BO sin delimitador: "campo1""campo2""campo3"
+        df_csv, csv_layout, csv_encoding = read_flatfile_csv(temp_csv_path)
+        if df_csv is None:
+            notify_failure(
+                "lectura del archivo de entrada",
+                f"No fue posible leer/decodificar {temp_csv_path} en ninguno de los formatos "
+                f"ni codificaciones esperadas.",
+            )
+            return False
+    else:
+        notify_failure(
+            "lectura del archivo de entrada",
+            f"No se encontró el archivo de entrada en {os.path.abspath(base_path)}: "
+            f"ni {input_xlsx_filename} ni {input_zip_filename}.",
+        )
         return False
 
-    try:
-        with zipfile.ZipFile(input_zip_path, 'r') as zip_ref:
-            if csv_filename not in zip_ref.namelist():
-                notify_failure("lectura del archivo de entrada", f"El archivo {input_zip_filename} no contiene {csv_filename}")
-                return False
-            zip_ref.extract(csv_filename, path=base_path)
-    except zipfile.BadZipFile:
-        notify_failure("lectura del archivo de entrada", f"El archivo {input_zip_path} no es un ZIP válido o está corrupto.")
-        return False
-    
     # 3. Leer archivos
-    logger.info(f"Leyendo archivos {csv_filename} y {sap_filename}...")
+    logger.info(f"Leyendo archivo de SAP {sap_filename}...")
+    if not os.path.isfile(sap_path):
+        # Los Customers_SAP*.xlsx ya se copiaron a SOURCE_FOLDER: usar esa copia
+        # como respaldo (en DATA_PATH pudieron haberse limpiado en una corrida anterior).
+        alt_folder = get_transformation_folder(base_path)
+        alt_path = resolve_sap_excel_path(alt_folder, sap_filename)
+        if os.path.isfile(alt_path):
+            logger.info(f"Usando copia de {sap_filename} en la carpeta de transformación: {alt_path}")
+            sap_path = alt_path
     if not os.path.exists(sap_path):
         notify_failure("lectura del archivo de SAP", f"No se encontró el archivo {sap_path}. Verifica que SAP exportó correctamente.")
         return False
 
-    # Leer CSV. Puede venir en UTF-8 o Windows-1252, y en dos formatos:
-    #  - CSV estándar separado por comas
-    #  - Formato de SAP BO sin delimitador: "campo1""campo2""campo3"
-    df_csv, csv_layout, csv_encoding = read_flatfile_csv(temp_csv_path)
-    if df_csv is None:
-        notify_failure(
-            "lectura del archivo de entrada",
-            f"No fue posible leer/decodificar {temp_csv_path} en ninguno de los formatos "
-            f"ni codificaciones esperadas.",
-        )
-        return False
-
-    # 3.1 CONTINGENCIA: el FlatFile.csv viene vacío (solo encabezado) por falla en la recarga de SAP BO.
+    # 3.1 CONTINGENCIA: el archivo de entrada viene vacío (solo encabezado) por falla en la recarga de SAP BO.
     # No se puede enviar un archivo vacío a Wells Fargo: se anula el proceso y se alerta por correo.
     if is_flatfile_empty(df_csv):
         logger.error(
-            f"CONTINGENCIA ACTIVADA: {csv_filename} no contiene filas de información "
+            f"CONTINGENCIA ACTIVADA: {input_desc} no contiene filas de información "
             f"(solo encabezado o archivo vacío). Se anula el proceso para no enviar "
             f"un archivo vacío a Wells Fargo."
         )
-        subject = f"[ALERTA] {AGENT_NAME} - {csv_filename} vacío: proceso anulado"
+        subject = f"[ALERTA] {AGENT_NAME} - archivo de entrada vacío: proceso anulado"
         body = (
-            f"Se detectó que el archivo {csv_filename} contenido en {input_zip_filename} "
+            f"Se detectó que el archivo de entrada ({input_desc}) "
             f"no tiene filas de información (solo encabezado o archivo vacío).\n\n"
             f"Fecha/hora de detección: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"Carpeta de datos: {os.path.abspath(base_path)}\n"
-            f"Archivo origen: {input_zip_path}\n\n"
+            f"Archivo origen: {os.path.join(os.path.abspath(base_path), input_desc.split(' -> ')[0])}\n\n"
             f"Acción tomada: el proceso fue ANULADO. No se envió ni se regeneró el archivo "
             f"{output_zip_filename}, por lo que Wells Fargo conserva la información de la "
             f"última carga exitosa.\n\n"
             f"Causa probable: falla en la recarga de SAP BO que origina el archivo.\n"
             f"Por favor revisar la fuente y volver a ejecutar el agente.\n"
         )
-        send_notification_email(subject, body, attachment_path=temp_csv_path)
+        attach_path = input_xlsx_path if input_source == "xlsx" else temp_csv_path
+        send_notification_email(subject, body, attachment_path=attach_path)
         logger.warning(
-            f"Proceso anulado. El ZIP original ({input_zip_filename}) y el ZIP de salida "
+            f"Proceso anulado. El archivo de entrada ({input_desc}) y el ZIP de salida "
             f"({output_zip_filename}) quedaron intactos."
         )
         return False
@@ -1872,7 +2007,9 @@ def process_wells_fargo_files(base_path):
     # 5. Identificar clientes faltantes
     # Llave CSV: Auth (segunda columna)
     # Llave SAP: Clean_Customer
-    csv_auth_list = set(df_csv['Auth'].dropna().unique())
+    csv_auth_list = set(
+        a for a in df_csv['Auth'].dropna().unique() if str(a).strip() != ""
+    )
     
     # Obtener todos los clientes de SAP que no estén en el CSV y eliminar duplicados
     missing_customers = df_sap[~df_sap['Clean_Customer'].isin(csv_auth_list)].drop_duplicates(subset=['Clean_Customer'])
@@ -1904,23 +2041,35 @@ def process_wells_fargo_files(base_path):
         df_new = pd.DataFrame(new_rows)
         df_updated = pd.concat([df_csv, df_new], ignore_index=True)
 
-    # Guardar CSV actualizado (preservando el formato del archivo original)
+    # Guardar CSV actualizado (la salida a Wells Fargo siempre es CSV estándar;
+    # si la entrada fue ZIP se preserva su formato original)
     write_flatfile_csv(df_updated, temp_csv_path, csv_layout, csv_encoding)
     logger.info(f"CSV actualizado guardado con {len(df_updated)} filas en total.")
 
     # 7. Repackage y Cleanup
     logger.info("Repackaging ZIP y limpiando...")
-    
-    # Eliminar el zip original
-    os.remove(input_zip_path)
-    
+
+    # Eliminar el archivo de entrada (Excel suelto o ZIP anterior)
+    input_path_to_remove = input_xlsx_path if input_source == "xlsx" else input_zip_path
+    try:
+        os.remove(input_path_to_remove)
+    except FileNotFoundError:
+        pass
+
     # Crear nuevo zip con el CSV actualizado
     logger.info(f"Creando {output_zip_path}...")
     with zipfile.ZipFile(output_zip_path, 'w', zipfile.ZIP_DEFLATED) as zip_new:
         zip_new.write(temp_csv_path, arcname=csv_filename)
-    
-    # Eliminar el CSV extraído
-    os.remove(temp_csv_path)
+
+    # Eliminar el CSV temporal
+    try:
+        os.remove(temp_csv_path)
+    except FileNotFoundError:
+        pass
+
+    # Dejar en DATA_PATH solamente el ZIP de salida (los Customers_SAP*.xlsx ya
+    # quedaron copiados en SOURCE_FOLDER antes de las transformaciones)
+    cleanup_data_path(base_path, output_zip_path)
     
     # 8. Notificación de éxito con resumen ejecutivo (se desactiva con SUCCESS_NOTIFICATION=false en .env)
     send_success = os.getenv("SUCCESS_NOTIFICATION", "true").strip().lower() in ("1", "true", "yes")
