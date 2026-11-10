@@ -1431,9 +1431,89 @@ def write_flatfile_csv(df, csv_path, layout, encoding="utf-8"):
     else:
         df.to_csv(csv_path, index=False, quoting=1) # quoting=1 (QUOTE_ALL)
 
-def _flatfile_excel_cell(value):
+EXCEL_EPOCH = datetime(1899, 12, 30)
+# Rango plausible de seriales Excel para Due Date (1947-2064 aprox.).
+# Se limita la conversión automática a la columna "Due Date" para no
+# alterar importes u otros códigos numéricos que coincidan en rango.
+EXCEL_SERIAL_MIN = 20000
+EXCEL_SERIAL_MAX = 60000
+
+def _format_mmddyyyy(dt):
+    # Formato M/D/YYYY sin ceros a la izquierda, como lo muestra el
+    # FlatFile OK (p. ej. "9/30/2026", "11/8/2026").
+    return f"{dt.month}/{dt.day}/{dt.year}"
+
+def _excel_serial_to_mmddyyyy(serial):
+    # Convierte un serial de Excel (días desde 1899-12-30) a M/D/YYYY.
+    # Devuelve None si está fuera del rango plausible de Due Date.
+    try:
+        days = int(float(serial))
+    except Exception:
+        return None
+    if not (EXCEL_SERIAL_MIN <= days <= EXCEL_SERIAL_MAX):
+        return None
+    try:
+        frac = float(serial) - days
+    except Exception:
+        frac = 0
+    try:
+        dt = EXCEL_EPOCH + pd.Timedelta(days=days, seconds=round(frac * 86400))
+    except Exception:
+        dt = EXCEL_EPOCH + pd.Timedelta(days=days)
+    return _format_mmddyyyy(dt)
+
+def _normalize_due_date_text(text):
+    # Normaliza un texto ya convertido de la columna Due Date:
+    # seriales ("46341", "46341.0") -> M/D/YYYY; fechas con "/" o "-"
+    # se reformatean a M/D/YYYY; lo demás se deja intacto.
+    s = str(text).strip()
+    if not s:
+        return ""
+    if "/" in s or "-" in s:
+        # Ya parece fecha: intentar normalizar a M/D/YYYY sin ceros.
+        m = re.fullmatch(r"(\d{1,4})\s*/\s*(\d{1,2})\s*/\s*(\d{2,4})(?:\s+\d{1,2}:\d{2}(:\d{2})?)?", s)
+        if m:
+            a, b, c = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if c < 100:
+                c += 2000
+            # Si el primer grupo es año (YYYY/M/D), reordenar a M/D/YYYY.
+            if a > 31 and len(m.group(1)) == 4:
+                year, month, day = a, b, c
+            else:
+                month, day, year = a, b, c
+            try:
+                return _format_mmddyyyy(datetime(year, month, day))
+            except ValueError:
+                return s
+        m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ]\d{1,2}:\d{2}(:\d{2})?)?", s)
+        if m:
+            try:
+                return _format_mmddyyyy(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+            except ValueError:
+                return s
+        m = re.fullmatch(r"(\d{1,2})-(\d{1,2})-(\d{4})", s)
+        if m:
+            try:
+                return _format_mmddyyyy(datetime(int(m.group(3)), int(m.group(1)), int(m.group(2))))
+            except ValueError:
+                return s
+        return s
+    # Posible serial como texto ("46341", "46341.0")
+    try:
+        num = float(s.replace(",", ""))
+    except Exception:
+        return s
+    if num.is_integer() or True:
+        converted = _excel_serial_to_mmddyyyy(num)
+        if converted is not None:
+            return converted
+    return s
+
+def _flatfile_excel_cell(value, is_due_date=False):
     # Normaliza una celda del Excel de SAP BO a texto plano (como la leía el CSV):
-    # vacíos -> "", fechas -> MM/DD/YYYY, flotantes enteros -> sin ".0".
+    # vacíos -> "", fechas -> M/D/YYYY, flotantes enteros -> sin ".0".
+    # Los seriales numéricos de Excel en la columna Due Date (p. ej. 46341)
+    # se convierten a M/D/YYYY; en otras columnas se dejan como número.
     if value is None:
         return ""
     try:
@@ -1442,10 +1522,22 @@ def _flatfile_excel_cell(value):
     except Exception:
         pass
     if isinstance(value, (datetime, pd.Timestamp)):
-        return value.strftime("%m/%d/%Y")
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value).strip()
+        try:
+            return _format_mmddyyyy(value)
+        except Exception:
+            return value.strftime("%m/%d/%Y")
+    if isinstance(value, (int, float)):
+        if is_due_date:
+            converted = _excel_serial_to_mmddyyyy(value)
+            if converted is not None:
+                return converted
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value).strip()
+    text = str(value).strip()
+    if is_due_date and text:
+        return _normalize_due_date_text(text)
+    return text
 
 def read_flatfile_excel(xlsx_path):
     # Lee el FlatFile en formato Excel (SAP BO) y devuelve un DataFrame de texto
@@ -1481,10 +1573,23 @@ def read_flatfile_excel(xlsx_path):
     header = [str(v).strip() if pd.notna(v) else "" for v in raw.iloc[header_idx]]
     data = raw.iloc[header_idx + 1:].copy()
     data.columns = list(range(len(header)))
+    due_date_positions = {
+        idx for idx, name in enumerate(header)
+        if str(name).strip().lower() == "due date"
+    }
     df = pd.DataFrame(
-        [[_flatfile_excel_cell(v) for v in row] for row in data.itertuples(index=False, name=None)],
+        [
+            [_flatfile_excel_cell(v, is_due_date=(idx in due_date_positions)) for idx, v in enumerate(row)]
+            for row in data.itertuples(index=False, name=None)
+        ],
         columns=header,
     )
+    # Segunda pasada de seguridad: si algún serial llegó como texto
+    # (p. ej. "46341"), convertirlo también a M/D/YYYY.
+    for col in [c for c in df.columns if str(c).strip().lower() == "due date"]:
+        df[col] = df[col].apply(
+            lambda v: _normalize_due_date_text(v) if str(v).strip() else v
+        )
     # Eliminar filas totalmente vacías y columnas sin encabezado
     df = df.loc[:, [c for c in df.columns if str(c).strip() != ""]]
     df = df[(df.astype(str) != "").any(axis=1)].reset_index(drop=True)
@@ -2021,7 +2126,7 @@ def process_wells_fargo_files(base_path):
         logger.info(f"Insertando {len(missing_customers)} clientes faltantes...")
         
         # 6. Preparar datos dummy
-        today_str = datetime.now().strftime("%m/%d/%Y")
+        today_str = _format_mmddyyyy(datetime.now())
         
         new_rows = []
         for _, row in missing_customers.iterrows():
