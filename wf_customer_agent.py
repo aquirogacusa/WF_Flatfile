@@ -181,37 +181,53 @@ def is_flatfile_empty(df):
 #     return URL_BASE + encrypt_invoice_no(invoice_no)
 # ===========================================================
 
-def ensure_sap_running():
-    try:
-        win32com.client.GetObject("SAPGUI")
+def ensure_sap_running(wait_seconds=90):
+    # El objeto COM "SAPGUI" solo existe cuando SAP Logon esta abierto e
+    # inicializado. En produccion una espera fija de 10 segundos no siempre
+    # alcanza (error -2147221020 'Invalid syntax'): se hace polling hasta que
+    # el objeto COM este registrado o se agote la espera.
+    def _sapgui_object_ready():
+        try:
+            win32com.client.GetObject("SAPGUI")
+            return True
+        except Exception:
+            return False
+
+    if _sapgui_object_ready():
         return True
-    except:
-        pass
-        
+
     logger.info("SAP Logon no está abierto. Intentando iniciarlo automáticamente...")
     common_paths = [
         r"C:\Program Files (x86)\SAP\FrontEnd\SAPGUI\saplogon.exe",
         r"C:\Program Files\SAP\FrontEnd\SAPGUI\saplogon.exe"
     ]
-    
+
     sap_path = None
     for path in common_paths:
         if os.path.exists(path):
             sap_path = path
             break
-            
+
     if not sap_path:
         logger.error("No se pudo encontrar el ejecutable saplogon.exe en las rutas comunes.")
         return False
-        
+
     try:
         subprocess.Popen([sap_path])
-        logger.info("Abriendo SAP Logon. Esperando a que el sistema inicialice...")
-        time.sleep(10) # Esperar a que SAP inicie y registre los objetos COM
-        return True
     except Exception as e:
         logger.error(f"Error al intentar abrir SAP Logon: {e}")
         return False
+
+    logger.info(f"Abriendo SAP Logon. Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)...")
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        time.sleep(3) # Esperar a que SAP inicie y registre los objetos COM
+        if _sapgui_object_ready():
+            time.sleep(2) # Margen extra tras el primer registro del objeto COM
+            logger.info("SAP Logon disponible (objeto COM 'SAPGUI' registrado).")
+            return True
+    logger.error(f"SAP Logon no registró el objeto COM 'SAPGUI' después de {wait_seconds} segundos.")
+    return False
 
 def _iter_sap_controls(component, max_depth=12):
     # Recorre recursivamente el arbol de controles de un componente de SAP GUI
@@ -1758,10 +1774,13 @@ def sync_sap_files_for_transform(base_path, target_folder):
         except Exception as e:
             logger.warning(f"[TRANSFORM] No se pudo copiar {src} a {dst}: {e}")
 
-def cleanup_data_path(base_path, keep_path):
+def cleanup_data_path(base_path, keep_path, preserve_customers=False):
     # Al final del proceso exitoso, DATA_PATH debe quedar solo con el ZIP de salida:
     # se eliminan los Customers_SAP*.xlsx (ya copiados a SOURCE_FOLDER) y restos.
     # Si SOURCE_FOLDER == DATA_PATH no se borran (son los mismos archivos).
+    # Con preserve_customers=True (extraccion SAP fallida) NO se eliminan los
+    # Customers_SAP*: son la informacion mas reciente disponible y NO quedaron
+    # copiados en SOURCE_FOLDER, asi que borrarlos perderia la copia mas nueva.
     if get_transformation_folder(base_path) == base_path:
         logger.info("SOURCE_FOLDER coincide con DATA_PATH: no se eliminan archivos intermedios.")
         return
@@ -1781,6 +1800,9 @@ def cleanup_data_path(base_path, keep_path):
     keep_abs = os.path.abspath(keep_path)
     for name in sorted(candidates):
         if not name:
+            continue
+        if preserve_customers and name.startswith("Customers_SAP"):
+            logger.info(f"Extracción SAP fallida: se conserva {name} en DATA_PATH (información más reciente disponible).")
             continue
         path = os.path.join(base_path, name)
         if os.path.abspath(path) == keep_abs:
@@ -1923,22 +1945,33 @@ def process_wells_fargo_files(base_path):
     logger.info(f"Carpeta de datos: {os.path.abspath(base_path)}")
 
     # 1. Ejecutar extracción de SAP
-    if not extract_sap_report(base_path):
+    sap_extraction_ok = extract_sap_report(base_path)
+    if not sap_extraction_ok:
         logger.warning("La extracción desde SAP no finalizó correctamente; se continuará con el archivo Customers_SAP.xlsx existente si está disponible.")
         send_notification_email(
             f"[ALERTA] {AGENT_NAME} - fallo al extraer reporte de SAP",
             f"No fue posible extraer el reporte de SAP (transacción ZSD_POS_1052).\n\n"
             f"Fecha/hora: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"Carpeta de datos: {os.path.abspath(base_path)}\n\n"
-            f"El agente continuó el proceso con el archivo Customers_SAP.xlsx existente "
-            f"(puede estar desactualizado). Revise el log del agente para más información.\n"
+            f"El agente continuó el proceso del ZIP con el archivo Customers_SAP.xlsx "
+            f"existente (puede estar desactualizado).\n"
+            f"NO se generaron Maestro Clientes ni Upload EasyRoute en esta corrida "
+            f"para no publicar datos desactualizados como si fueran nuevos.\n"
+            f"Revise el log del agente para más información.\n"
         )
+        # Regla de fiabilidad: si la extracción falló NO se generan los archivos
+        # de transformación (Maestro Clientes / Upload EasyRoute) con la fecha de
+        # hoy, porque representarían datos viejos como si fueran nuevos.
+        logger.warning(
+            "Extracción SAP fallida: se omiten Maestro Clientes y Upload EasyRoute "
+            "(no se generan archivos con datos desactualizados)."
+        )
+    else:
+        # 1.1 Maestro Clientes: merge de Customers_SAP.xlsx + Customers_SAP_Z5.xlsx
+        run_customers_master_merge(base_path)
 
-    # 1.1 Maestro Clientes: merge de Customers_SAP.xlsx + Customers_SAP_Z5.xlsx
-    run_customers_master_merge(base_path)
-
-    # 1.2 Upload EasyRoute: filtrado del Maestro Clientes por vendedores DSD
-    run_easyroute_upload(base_path)
+        # 1.2 Upload EasyRoute: filtrado del Maestro Clientes por vendedores DSD
+        run_easyroute_upload(base_path)
     
     input_xlsx_filename = os.getenv(
         "INPUT_XLSX_FILENAME",
@@ -2173,19 +2206,28 @@ def process_wells_fargo_files(base_path):
         pass
 
     # Dejar en DATA_PATH solamente el ZIP de salida (los Customers_SAP*.xlsx ya
-    # quedaron copiados en SOURCE_FOLDER antes de las transformaciones)
-    cleanup_data_path(base_path, output_zip_path)
+    # quedaron copiados en SOURCE_FOLDER antes de las transformaciones). Si la
+    # extraccion fallo, se conservan: son la informacion mas reciente disponible.
+    cleanup_data_path(base_path, output_zip_path, preserve_customers=not sap_extraction_ok)
     
     # 8. Notificación de éxito con resumen ejecutivo (se desactiva con SUCCESS_NOTIFICATION=false en .env)
     send_success = os.getenv("SUCCESS_NOTIFICATION", "true").strip().lower() in ("1", "true", "yes")
     if send_success:
         total_cartera = pd.to_numeric(df_csv["Amount Due"], errors="coerce").sum()
+        stale_note = (
+            "ATENCIÓN: la extracción de SAP falló en esta corrida; el ZIP se generó "
+            "con el archivo Customers_SAP.xlsx más reciente disponible (puede ser "
+            "de una fecha anterior). No se generaron Maestro Clientes ni Upload "
+            "EasyRoute.\n\n"
+            if not sap_extraction_ok else ""
+        )
         success_body = (
             f"Resumen ejecutivo - {AGENT_NAME}\n\n"
             f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"Total valor de cartera: ${total_cartera:,.2f}\n"
             f"Clientes con cartera: {df_csv['Auth'].nunique()}\n"
             f"Clientes agregados sin cartera: {len(missing_customers)}\n\n"
+            f"{stale_note}"
             f"Se dejó en el path de red el archivo {output_zip_filename} para transmitir a Wells Fargo exitosamente.\n"
         )
         send_notification_email(f"[INFO] {AGENT_NAME} - proceso exitoso", success_body)
