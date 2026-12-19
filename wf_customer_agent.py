@@ -228,6 +228,66 @@ def _sap_logon_candidates():
         existing.append(path)
     return existing
 
+def _sap_logon_shortcuts():
+    # Localiza accesos directos (.lnk) que apuntan a saplogon.exe. Abrirlos via
+    # Shell (invocar el verbo "open") es lo mas parecido al doble click real
+    # del usuario, que en produccion si funciona.
+    found = []
+
+    def _add(full):
+        key = os.path.normcase(os.path.abspath(full))
+        if key not in {os.path.normcase(os.path.abspath(p)) for p in found}:
+            found.append(full)
+
+    env_lnk = os.getenv("SAP_LOGON_LNK", "").strip()
+    if env_lnk and os.path.isfile(env_lnk):
+        _add(env_lnk)
+
+    try:
+        wsh = win32com.client.Dispatch("WScript.Shell")
+    except Exception:
+        wsh = None
+    if wsh is not None:
+        desktop_dirs = []
+        for special in ("Desktop", "AllUsersDesktop"):
+            try:
+                d = wsh.SpecialFolders(special)
+                if d:
+                    desktop_dirs.append(d)
+            except Exception:
+                pass
+        if not desktop_dirs:
+            desktop_dirs = [
+                os.path.join(os.path.expanduser("~"), "Desktop"),
+                r"C:\Users\Public\Desktop",
+            ]
+        for desktop_dir in desktop_dirs:
+            try:
+                names = os.listdir(desktop_dir)
+            except Exception:
+                continue
+            for name in names:
+                if not name.lower().endswith(".lnk"):
+                    continue
+                full = os.path.join(desktop_dir, name)
+                try:
+                    target = wsh.CreateShortcut(full).TargetPath
+                except Exception:
+                    continue
+                if target and os.path.basename(target).lower() == "saplogon.exe":
+                    _add(full)
+    return found
+
+def _invoke_shortcut(lnk_path):
+    # Equivalente al doble click sobre el icono: invoca el verbo "open" del
+    # elemento tal como lo hace el Shell de Windows (Explorer).
+    shell = win32com.client.Dispatch("Shell.Application")
+    folder, name = os.path.split(lnk_path)
+    item = shell.Namespace(folder).ParseName(name)
+    if item is None:
+        raise RuntimeError(f"El Shell no encontro el acceso directo: {lnk_path}")
+    item.InvokeVerb("open")
+
 def _saplogon_process_running():
     # ¿Hay algun saplogon.exe vivo? Diagnostico del arranque: si no queda vivo
     # tras el lanzamiento, el proceso sale de inmediato (instancia unica que
@@ -251,35 +311,49 @@ def ensure_sap_running(wait_seconds=45, max_launches=6):
         return True
 
     logger.info("SAP Logon no está abierto. Intentando iniciarlo automáticamente...")
+
+    # Objetivos en orden de preferencia: primero los accesos directos (simulan
+    # el doble click real que si funciona en produccion), luego los exe directos.
+    shortcuts = _sap_logon_shortcuts()
     candidates = _sap_logon_candidates()
-    if not candidates:
+    targets = [("lnk", p) for p in shortcuts] + [("exe", p) for p in candidates]
+
+    if not targets:
         logger.error(
-            "No se pudo encontrar el ejecutable saplogon.exe en las rutas comunes "
-            "(o en SAP_LOGON_PATH del .env)."
+            "No se pudo encontrar el ejecutable saplogon.exe ni accesos directos "
+            "(configure SAP_LOGON_PATH / SAP_LOGON_LNK en .env)."
         )
         return False
-    for path in candidates:
-        logger.info(f"Instalación SAP Logon disponible: {path}")
+    for kind, path in targets:
+        logger.info(f"Objetivo SAP Logon disponible ({kind}): {path}")
 
-    for path in candidates:
-        for launch in range(1, max_launches + 1):
+    for idx, (kind, path) in enumerate(targets):
+        attempts = max_launches if idx == 0 else 2
+        for launch in range(1, attempts + 1):
             _kill_stale_sap_logon()
-            # Lanzar como lo hace un doble-click: os.startfile usa ShellExecuteEx
-            # del Shell (misma via que el acceso directo); Popen como respaldo.
             launched_via = None
             try:
-                os.startfile(path)
-                launched_via = "os.startfile (ShellExecute)"
-            except Exception:
-                try:
-                    subprocess.Popen([path], cwd=os.path.dirname(path))
-                    launched_via = "subprocess.Popen"
-                except Exception as e:
-                    logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
-                    break
+                if kind == "lnk":
+                    # Doble click simulado sobre el acceso directo del escritorio
+                    try:
+                        _invoke_shortcut(path)
+                        launched_via = "InvokeVerb('open') sobre acceso directo (doble click simulado)"
+                    except Exception:
+                        os.startfile(path)
+                        launched_via = "os.startfile sobre acceso directo"
+                else:
+                    try:
+                        os.startfile(path)
+                        launched_via = "os.startfile (ShellExecute)"
+                    except Exception:
+                        subprocess.Popen([path], cwd=os.path.dirname(path))
+                        launched_via = "subprocess.Popen"
+            except Exception as e:
+                logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
+                break
 
             logger.info(
-                f"Abriendo SAP Logon (intento {launch}/{max_launches}, {path}, via {launched_via}). "
+                f"Abriendo SAP Logon (intento {launch}/{attempts}, {path}, via {launched_via}). "
                 f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
             )
             deadline = time.time() + wait_seconds
@@ -314,7 +388,7 @@ def ensure_sap_running(wait_seconds=45, max_launches=6):
 
     _kill_stale_sap_logon() # No dejar procesos colgados tras el ultimo intento
     logger.error(
-        f"SAP Logon no quedó disponible tras {max_launches} lanzamientos por instalación "
+        f"SAP Logon no quedó disponible tras agotar los lanzamientos (accesos directos y exe) "
         f"con limpieza de procesos. Causa probable documentada: crash de SAP GUI "
         f"(0xc0000409) en Windows 11 24H2 - ver SAP Note 3595651; requiere "
         f"actualizacion de SAP GUI o gestion del EDR por TI."
