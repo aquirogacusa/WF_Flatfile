@@ -181,18 +181,35 @@ def is_flatfile_empty(df):
 #     return URL_BASE + encrypt_invoice_no(invoice_no)
 # ===========================================================
 
-def ensure_sap_running(wait_seconds=90):
-    # El objeto COM "SAPGUI" solo existe cuando SAP Logon esta abierto e
-    # inicializado. En produccion una espera fija de 10 segundos no siempre
-    # alcanza (error -2147221020 'Invalid syntax'): se hace polling hasta que
-    # el objeto COM este registrado o se agote la espera.
-    def _sapgui_object_ready():
-        try:
-            win32com.client.GetObject("SAPGUI")
-            return True
-        except Exception:
-            return False
+def _sapgui_object_ready():
+    try:
+        win32com.client.GetObject("SAPGUI")
+        return True
+    except Exception:
+        return False
 
+def _kill_stale_sap_logon():
+    # saplogon.exe es de instancia unica: si queda un proceso colgado/oculto
+    # (de una corrida anterior que fallo, o de otra sesion), los arranques
+    # nuevos le ceden el control y no abren ventana ni registran el objeto COM.
+    # Solo se invoca cuando el objeto COM NO esta disponible, por lo que nunca
+    # cierra una sesion SAP que este utilizable.
+    try:
+        result = subprocess.run(
+            ["taskkill", "/F", "/IM", "saplogon.exe"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            logger.info("Limpieza: procesos saplogon.exe previos finalizados (sin objeto COM registrado).")
+            time.sleep(2) # Dar tiempo a que Windows libere el proceso
+    except Exception as e:
+        logger.warning(f"No se pudo finalizar procesos saplogon.exe previos: {e}")
+
+def ensure_sap_running(attempts=3, wait_seconds=45):
+    # El objeto COM "SAPGUI" solo existe cuando SAP Logon esta abierto e
+    # inicializado en esta sesion. Si un saplogon.exe zombie bloquea el
+    # arranque, se limpia y se reintenta; sin limpieza cada intento falla
+    # de la misma forma (proceso unico, sin ventana, sin COM).
     if _sapgui_object_ready():
         return True
 
@@ -212,21 +229,32 @@ def ensure_sap_running(wait_seconds=90):
         logger.error("No se pudo encontrar el ejecutable saplogon.exe en las rutas comunes.")
         return False
 
-    try:
-        subprocess.Popen([sap_path])
-    except Exception as e:
-        logger.error(f"Error al intentar abrir SAP Logon: {e}")
-        return False
+    for attempt in range(1, attempts + 1):
+        _kill_stale_sap_logon()
+        try:
+            subprocess.Popen([sap_path])
+        except Exception as e:
+            logger.error(f"Error al intentar abrir SAP Logon: {e}")
+            return False
 
-    logger.info(f"Abriendo SAP Logon. Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)...")
-    deadline = time.time() + wait_seconds
-    while time.time() < deadline:
-        time.sleep(3) # Esperar a que SAP inicie y registre los objetos COM
-        if _sapgui_object_ready():
-            time.sleep(2) # Margen extra tras el primer registro del objeto COM
-            logger.info("SAP Logon disponible (objeto COM 'SAPGUI' registrado).")
-            return True
-    logger.error(f"SAP Logon no registró el objeto COM 'SAPGUI' después de {wait_seconds} segundos.")
+        logger.info(
+            f"Abriendo SAP Logon (intento {attempt}/{attempts}). "
+            f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
+        )
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            time.sleep(3) # Esperar a que SAP inicie y registre los objetos COM
+            if _sapgui_object_ready():
+                time.sleep(2) # Margen extra tras el primer registro del objeto COM
+                logger.info("SAP Logon disponible (objeto COM 'SAPGUI' registrado).")
+                return True
+        logger.warning(
+            f"Intento {attempt}: SAP Logon no registró el objeto COM 'SAPGUI' "
+            f"después de {wait_seconds} segundos."
+        )
+
+    _kill_stale_sap_logon() # No dejar procesos colgados tras el ultimo intento
+    logger.error(f"SAP Logon no quedó disponible tras {attempts} intentos con limpieza de procesos.")
     return False
 
 def _iter_sap_controls(component, max_depth=12):
