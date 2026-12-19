@@ -205,7 +205,30 @@ def _kill_stale_sap_logon():
     except Exception as e:
         logger.warning(f"No se pudo finalizar procesos saplogon.exe previos: {e}")
 
-def ensure_sap_running(attempts=3, wait_seconds=45):
+def _sap_logon_candidates():
+    # Rutas candidatas de saplogon.exe. SAP_LOGON_PATH (.env) tiene prioridad:
+    # permite fijar la instalacion que funciona en cada maquina (p.ej. 64-bit),
+    # ya que con un python 64-bit el COM de scripting de un SAP GUI 32-bit
+    # puede no ser visible (error 'Invalid syntax').
+    candidates = []
+    env_path = os.getenv("SAP_LOGON_PATH", "").strip()
+    if env_path:
+        candidates.append(env_path)
+    candidates.extend([
+        r"C:\Program Files (x86)\SAP\FrontEnd\SAPGUI\saplogon.exe",
+        r"C:\Program Files\SAP\FrontEnd\SAPGUI\saplogon.exe",
+    ])
+    # Quitar duplicados y conservar solo las rutas que existen
+    seen, existing = set(), []
+    for path in candidates:
+        key = os.path.normcase(os.path.normpath(path))
+        if key in seen or not os.path.isfile(path):
+            continue
+        seen.add(key)
+        existing.append(path)
+    return existing
+
+def ensure_sap_running(wait_seconds=45):
     # El objeto COM "SAPGUI" solo existe cuando SAP Logon esta abierto e
     # inicializado en esta sesion. Si un saplogon.exe zombie bloquea el
     # arranque, se limpia y se reintenta; sin limpieza cada intento falla
@@ -214,31 +237,26 @@ def ensure_sap_running(attempts=3, wait_seconds=45):
         return True
 
     logger.info("SAP Logon no está abierto. Intentando iniciarlo automáticamente...")
-    common_paths = [
-        r"C:\Program Files (x86)\SAP\FrontEnd\SAPGUI\saplogon.exe",
-        r"C:\Program Files\SAP\FrontEnd\SAPGUI\saplogon.exe"
-    ]
-
-    sap_path = None
-    for path in common_paths:
-        if os.path.exists(path):
-            sap_path = path
-            break
-
-    if not sap_path:
-        logger.error("No se pudo encontrar el ejecutable saplogon.exe en las rutas comunes.")
+    candidates = _sap_logon_candidates()
+    if not candidates:
+        logger.error(
+            "No se pudo encontrar el ejecutable saplogon.exe en las rutas comunes "
+            "(o en SAP_LOGON_PATH del .env)."
+        )
         return False
+    for path in candidates:
+        logger.info(f"Instalación SAP Logon disponible: {path}")
 
-    for attempt in range(1, attempts + 1):
+    for path in candidates:
         _kill_stale_sap_logon()
         try:
-            subprocess.Popen([sap_path])
+            subprocess.Popen([path], cwd=os.path.dirname(path))
         except Exception as e:
-            logger.error(f"Error al intentar abrir SAP Logon: {e}")
-            return False
+            logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
+            continue
 
         logger.info(
-            f"Abriendo SAP Logon (intento {attempt}/{attempts}). "
+            f"Abriendo SAP Logon ({path}). "
             f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
         )
         deadline = time.time() + wait_seconds
@@ -246,15 +264,15 @@ def ensure_sap_running(attempts=3, wait_seconds=45):
             time.sleep(3) # Esperar a que SAP inicie y registre los objetos COM
             if _sapgui_object_ready():
                 time.sleep(2) # Margen extra tras el primer registro del objeto COM
-                logger.info("SAP Logon disponible (objeto COM 'SAPGUI' registrado).")
+                logger.info(f"SAP Logon disponible ({path}, objeto COM 'SAPGUI' registrado).")
                 return True
         logger.warning(
-            f"Intento {attempt}: SAP Logon no registró el objeto COM 'SAPGUI' "
+            f"SAP Logon ({path}) no registró el objeto COM 'SAPGUI' "
             f"después de {wait_seconds} segundos."
         )
 
     _kill_stale_sap_logon() # No dejar procesos colgados tras el ultimo intento
-    logger.error(f"SAP Logon no quedó disponible tras {attempts} intentos con limpieza de procesos.")
+    logger.error("SAP Logon no quedó disponible tras probar todas las instalaciones con limpieza de procesos.")
     return False
 
 def _iter_sap_controls(component, max_depth=12):
