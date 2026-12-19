@@ -1528,9 +1528,15 @@ def extract_sap_report(base_path):
         except Exception as e:
             logger.warning(f"No se pudo cerrar la sesión de SAP correctamente: {e}")
         
-        # Cerrar completamente SAP Logon
-        logger.info("Cerrando aplicación SAP Logon...")
-        subprocess.run(["taskkill", "/F", "/IM", "saplogon.exe"], capture_output=True)
+        # Cerrar completamente SAP Logon, salvo SAP_KEEP_OPEN=true: con eso se
+        # deja SAP Logon abierto tras la extraccion exitosa (ya se hizo logout
+        # limpio) para que la proxima corrida no necesite lanzarlo de nuevo
+        # (util si el arrancar saplogon.exe es intermitente por el entorno).
+        if os.getenv("SAP_KEEP_OPEN", "false").strip().lower() in ("1", "true", "yes"):
+            logger.info("SAP_KEEP_OPEN=true: se deja SAP Logon abierto para la próxima ejecución.")
+        else:
+            logger.info("Cerrando aplicación SAP Logon...")
+            subprocess.run(["taskkill", "/F", "/IM", "saplogon.exe"], capture_output=True)
         
         logger.info("Extracción completada.")
         return True
