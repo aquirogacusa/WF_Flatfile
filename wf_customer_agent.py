@@ -241,11 +241,12 @@ def _saplogon_process_running():
     except Exception:
         return None
 
-def ensure_sap_running(wait_seconds=45):
+def ensure_sap_running(wait_seconds=45, max_launches=6):
     # El objeto COM "SAPGUI" solo existe cuando SAP Logon esta abierto e
-    # inicializado en esta sesion. Si un saplogon.exe zombie bloquea el
-    # arranque, se limpia y se reintenta; sin limpieza cada intento falla
-    # de la misma forma (proceso unico, sin ventana, sin COM).
+    # inicializado en esta sesion. En produccion saplogon.exe puede crashear
+    # poco despues de arrancar (crash intermitente 0xc0000409, SAP GUI viejo
+    # sobre Windows 11 24H2 con EDR): si el proceso muere temprano se relanza
+    # de inmediato hasta max_launches veces.
     if _sapgui_object_ready():
         return True
 
@@ -261,52 +262,63 @@ def ensure_sap_running(wait_seconds=45):
         logger.info(f"Instalación SAP Logon disponible: {path}")
 
     for path in candidates:
-        _kill_stale_sap_logon()
-        # Lanzar como lo hace un doble-click: os.startfile usa ShellExecuteEx
-        # del Shell (misma via que el acceso directo), a diferencia de
-        # subprocess.Popen (CreateProcess crudo), con el que SAP Logon no
-        # llego a abrir ventana ni a registrar el objeto COM en produccion.
-        launched_via = None
-        try:
-            os.startfile(path)
-            launched_via = "os.startfile (ShellExecute)"
-        except Exception:
+        for launch in range(1, max_launches + 1):
+            _kill_stale_sap_logon()
+            # Lanzar como lo hace un doble-click: os.startfile usa ShellExecuteEx
+            # del Shell (misma via que el acceso directo); Popen como respaldo.
+            launched_via = None
             try:
-                subprocess.Popen([path], cwd=os.path.dirname(path))
-                launched_via = "subprocess.Popen"
-            except Exception as e:
-                logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
-                continue
+                os.startfile(path)
+                launched_via = "os.startfile (ShellExecute)"
+            except Exception:
+                try:
+                    subprocess.Popen([path], cwd=os.path.dirname(path))
+                    launched_via = "subprocess.Popen"
+                except Exception as e:
+                    logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
+                    break
 
-        logger.info(
-            f"Abriendo SAP Logon ({path}, via {launched_via}). "
-            f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
-        )
-        deadline = time.time() + wait_seconds
-        logged_first_check = False
-        while time.time() < deadline:
-            time.sleep(3) # Esperar a que SAP inicie y registre los objetos COM
-            if _sapgui_object_ready():
-                time.sleep(2) # Margen extra tras el primer registro del objeto COM
-                logger.info(f"SAP Logon disponible ({path}, objeto COM 'SAPGUI' registrado).")
-                return True
-            if not logged_first_check:
-                logged_first_check = True
+            logger.info(
+                f"Abriendo SAP Logon (intento {launch}/{max_launches}, {path}, via {launched_via}). "
+                f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
+            )
+            deadline = time.time() + wait_seconds
+            died_early = False
+            while time.time() < deadline:
+                time.sleep(2) # Esperar a que SAP inicie y registre los objetos COM
+                if _sapgui_object_ready():
+                    time.sleep(2) # Margen extra tras el primer registro del objeto COM
+                    logger.info(f"SAP Logon disponible ({path}, objeto COM 'SAPGUI' registrado).")
+                    return True
                 running = _saplogon_process_running()
                 if running is False:
+                    # Crash temprano conocido (proceso vivo NO): relanzar de
+                    # inmediato en lugar de agotar la espera completa.
                     logger.warning(
-                        "saplogon.exe no quedó vivo tras el lanzamiento "
-                        "(salió de inmediato: cedió a otra instancia, crash o bloqueo de antivirus)."
+                        f"Intento {launch}: saplogon.exe murió tras el lanzamiento "
+                        f"(crash de SAP GUI). Relanzando de inmediato..."
                     )
-        running = _saplogon_process_running()
-        state = {True: "SI", False: "NO", None: "?"}[running]
-        logger.warning(
-            f"SAP Logon ({path}) no registró el objeto COM 'SAPGUI' "
-            f"después de {wait_seconds} segundos (proceso vivo: {state})."
-        )
+                    died_early = True
+                    break
+            if died_early:
+                continue
+            running = _saplogon_process_running()
+            state = {True: "SI", False: "NO", None: "?"}[running]
+            logger.warning(
+                f"SAP Logon ({path}) no registró el objeto COM 'SAPGUI' "
+                f"después de {wait_seconds} segundos (proceso vivo: {state})."
+            )
+            if running is False:
+                continue
+            break # Vivo pero sin COM: relanzar no suele ayudar, probar siguiente instalacion
 
     _kill_stale_sap_logon() # No dejar procesos colgados tras el ultimo intento
-    logger.error("SAP Logon no quedó disponible tras probar todas las instalaciones con limpieza de procesos.")
+    logger.error(
+        f"SAP Logon no quedó disponible tras {max_launches} lanzamientos por instalación "
+        f"con limpieza de procesos. Causa probable documentada: crash de SAP GUI "
+        f"(0xc0000409) en Windows 11 24H2 - ver SAP Note 3595651; requiere "
+        f"actualizacion de SAP GUI o gestion del EDR por TI."
+    )
     return False
 
 def _iter_sap_controls(component, max_depth=12):
