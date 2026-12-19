@@ -228,6 +228,19 @@ def _sap_logon_candidates():
         existing.append(path)
     return existing
 
+def _saplogon_process_running():
+    # ¿Hay algun saplogon.exe vivo? Diagnostico del arranque: si no queda vivo
+    # tras el lanzamiento, el proceso sale de inmediato (instancia unica que
+    # cede a otra, crash silencioso o bloqueo de antivirus).
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq saplogon.exe"],
+            capture_output=True, text=True,
+        )
+        return "saplogon.exe" in (result.stdout or "").lower()
+    except Exception:
+        return None
+
 def ensure_sap_running(wait_seconds=45):
     # El objeto COM "SAPGUI" solo existe cuando SAP Logon esta abierto e
     # inicializado en esta sesion. Si un saplogon.exe zombie bloquea el
@@ -249,26 +262,47 @@ def ensure_sap_running(wait_seconds=45):
 
     for path in candidates:
         _kill_stale_sap_logon()
+        # Lanzar como lo hace un doble-click: os.startfile usa ShellExecuteEx
+        # del Shell (misma via que el acceso directo), a diferencia de
+        # subprocess.Popen (CreateProcess crudo), con el que SAP Logon no
+        # llego a abrir ventana ni a registrar el objeto COM en produccion.
+        launched_via = None
         try:
-            subprocess.Popen([path], cwd=os.path.dirname(path))
-        except Exception as e:
-            logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
-            continue
+            os.startfile(path)
+            launched_via = "os.startfile (ShellExecute)"
+        except Exception:
+            try:
+                subprocess.Popen([path], cwd=os.path.dirname(path))
+                launched_via = "subprocess.Popen"
+            except Exception as e:
+                logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
+                continue
 
         logger.info(
-            f"Abriendo SAP Logon ({path}). "
+            f"Abriendo SAP Logon ({path}, via {launched_via}). "
             f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
         )
         deadline = time.time() + wait_seconds
+        logged_first_check = False
         while time.time() < deadline:
             time.sleep(3) # Esperar a que SAP inicie y registre los objetos COM
             if _sapgui_object_ready():
                 time.sleep(2) # Margen extra tras el primer registro del objeto COM
                 logger.info(f"SAP Logon disponible ({path}, objeto COM 'SAPGUI' registrado).")
                 return True
+            if not logged_first_check:
+                logged_first_check = True
+                running = _saplogon_process_running()
+                if running is False:
+                    logger.warning(
+                        "saplogon.exe no quedó vivo tras el lanzamiento "
+                        "(salió de inmediato: cedió a otra instancia, crash o bloqueo de antivirus)."
+                    )
+        running = _saplogon_process_running()
+        state = {True: "SI", False: "NO", None: "?"}[running]
         logger.warning(
             f"SAP Logon ({path}) no registró el objeto COM 'SAPGUI' "
-            f"después de {wait_seconds} segundos."
+            f"después de {wait_seconds} segundos (proceso vivo: {state})."
         )
 
     _kill_stale_sap_logon() # No dejar procesos colgados tras el ultimo intento
