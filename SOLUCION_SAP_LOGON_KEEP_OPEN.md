@@ -266,3 +266,11 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=(Get-D
   CSV se procesa y el `Wells Fargo Bill File.zip` se genera igual (sin agregar clientes
   faltantes de SAP). La extracción de clientes puede quedar desactualizada; la cartera no.
 - El ZIP se escribe de forma atómica (`.tmp` + `os.replace`).
+- Cierre de Excel acotado: `_close_exported_excel_file` corre COM en hilo con timeout de 8 s
+  (Excel + autosave/OneDrive pueden bloquear `book.Close`/`Quit` indefinidamente). En el
+  diálogo de guardado se copia el archivo antes de intentar cerrar Excel/ventana.
+- Logout SAP acotado (`_logout_sap_session`, 20 s) también ante errores. Si el hijo de
+  extracción muere por timeout/error, el proceso principal ejecuta
+  `--sap-cleanup-only` (timeout 45 s) para hacer logoff de sesiones huérfanas de
+  `SAP_USER` en la conexión configurada, sin cerrar SAP Logon. Al inicio de cada
+  extracción también se limpian sesiones previas.

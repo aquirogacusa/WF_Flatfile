@@ -1108,9 +1108,19 @@ def _save_windows_dialog_to_target(hwnd_dlg, output_file):
                 found = _wait_for_new_file(default_file, pressed_at - 5, timeout=90)
                 if found:
                     time.sleep(2)  # Dar tiempo a que SAP abra el archivo con la app asociada
+                    # Copiar primero (el archivo ya tiene tamaño estable) para no
+                    # depender de que el cierre de Excel/ventana responda.
+                    copied = _copy_with_retry(default_file, output_file)
+                    if not copied:
+                        logger.warning(
+                            "No se pudo copiar el archivo aún; se intenta cerrar "
+                            "Excel/ventana y reintentar la copia..."
+                        )
                     _close_exported_excel_file(default_file)
                     _close_app_windows_for_file(default_file)
-                    if _copy_with_retry(default_file, output_file):
+                    if not copied:
+                        copied = _copy_with_retry(default_file, output_file)
+                    if copied:
                         logger.info(f"Archivo copiado a la ruta destino: {output_file}")
                         return True
                     logger.error("No se pudo copiar el archivo generado a la ruta destino.")
@@ -1136,20 +1146,22 @@ def _move_previous_output(output_file, previous_file):
         logger.warning(f"No se pudo apartar el archivo anterior ({e}); se continuará sin respaldo.")
     return False
 
-def _close_exported_excel_file(file_path):
+def _close_exported_excel_file(file_path, timeout=8):
     # SAP abre Excel automáticamente con el archivo exportado; se cierra para que no
     # quede bloqueado (otro proceso lo lee y la siguiente ejecución lo reemplaza).
-    try:
+    #
+    # Las llamadas COM a Excel pueden bloquearse indefinidamente si Excel muestra
+    # un diálogo (autosave/OneDrive "closing file", archivo en uso, etc.), dejando
+    # la extracción SAP colgada y la sesión SAP abierta en la transacción. Por eso
+    # el cierre se ejecuta en un hilo con timeout: si no responde, se continúa.
+    def _close_com():
         excel = win32com.client.GetObject(Class="Excel.Application")
-    except Exception:
-        return
-    try:
-        excel.DisplayAlerts = False
-    except Exception:
-        pass
-    target = os.path.basename(file_path).lower()
-    closed_any = False
-    try:
+        try:
+            excel.DisplayAlerts = False
+        except Exception:
+            pass
+        target = os.path.basename(file_path).lower()
+        closed_any = False
         for index in range(excel.Workbooks.Count, 0, -1):
             try:
                 book = excel.Workbooks(index)
@@ -1158,16 +1170,26 @@ def _close_exported_excel_file(file_path):
                     closed_any = True
             except Exception:
                 continue
+        try:
+            if excel.Workbooks.Count == 0:
+                excel.Quit()
+        except Exception:
+            pass
+        return closed_any
+
+    try:
+        result = _run_with_timeout(_close_com, timeout)
     except Exception as e:
         logger.warning(f"No se pudo cerrar el Excel del archivo exportado: {e}")
         return
-    if closed_any:
+    if result == "timeout":
+        logger.warning(
+            f"El cierre de Excel por COM excedió {timeout} s (posible diálogo de "
+            f"autosave/OneDrive); no se espera a Excel y se continúa."
+        )
+        return
+    if result:
         logger.info("Se cerró el Excel abierto automáticamente por SAP.")
-    try:
-        if excel.Workbooks.Count == 0:
-            excel.Quit()
-    except Exception:
-        pass
 
 def _close_app_windows_for_file(file_path, timeout=12):
     # SAP abre automáticamente el archivo exportado con la aplicación asociada. En los
@@ -1432,6 +1454,97 @@ def export_sap_report_to_file(session, output_file, timeout=180):
         logger.error(f"El archivo Excel no se generó en {timeout} segundos: {output_file}")
     return exported
 
+def _logout_sap_session(session=None, timeout=20):
+    # Cierra la sesión SAP (logoff) sin cerrar saplogon.exe. Se ejecuta en un
+    # hilo con timeout porque las llamadas COM de SAP también pueden bloquearse
+    # si hay un diálogo/modal pendiente.
+    def _do_logout():
+        sess = session
+        try:
+            if sess is None:
+                raise RuntimeError("Sesión vacía")
+            try:
+                sess.findById("wnd[0]")
+            except Exception:
+                sess = _refresh_sap_session(session)
+        except Exception:
+            sess = _refresh_sap_session(session)
+        if sess is None:
+            return False
+        for _ in range(2):
+            try:
+                sess.findById("wnd[0]/tbar[0]/btn[3]").press()  # Back (F3)
+            except Exception:
+                pass
+        try:
+            sess.findById("wnd[0]/tbar[0]/btn[15]").press()  # Exit (Shift+F3)
+        except Exception:
+            pass
+        try:
+            sess.findById("wnd[1]/usr/btnSPOP-OPTION1").press()  # Sí, cerrar sesión
+        except Exception:
+            pass
+        return True
+
+    try:
+        result = _run_with_timeout(_do_logout, timeout)
+    except Exception as e:
+        logger.warning(f"No se pudo cerrar la sesión de SAP: {e}")
+        return False
+    if result == "timeout":
+        logger.warning(f"El cierre de la sesión SAP excedió {timeout} s; se omite.")
+        return False
+    return bool(result)
+
+
+def _cleanup_stale_sap_sessions():
+    # Logoff de sesiones SAP que hayan quedado abiertas (p. ej. cuando el
+    # proceso hijo de extracción se mató por timeout). No cierra SAP Logon.
+    if not _sapgui_object_ready():
+        return False
+    try:
+        application = win32com.client.GetObject("SAPGUI").GetScriptingEngine
+    except Exception as e:
+        logger.warning(f"Limpieza SAP: no se pudo acceder a SAPGUI: {e}")
+        return False
+
+    target_connection = os.getenv("SAP_CONNECTION")
+    sap_user = (os.getenv("SAP_USER") or "").strip().lower()
+    sessions = []
+    try:
+        for connection in application.Children:
+            try:
+                description = connection.Description
+            except Exception:
+                description = None
+            if target_connection and description != target_connection:
+                continue
+            try:
+                sessions.extend(list(connection.Children))
+            except Exception:
+                continue
+    except Exception as e:
+        logger.warning(f"Limpieza SAP: error enumerando sesiones: {e}")
+        return False
+
+    if not sessions:
+        logger.info("Limpieza SAP: no había sesiones abiertas que cerrar.")
+        return False
+
+    closed = 0
+    for sess in sessions:
+        try:
+            user = (sess.Info.User or "").strip().lower()
+        except Exception:
+            user = ""
+        if sap_user and user != sap_user:
+            continue
+        if _logout_sap_session(sess, timeout=10):
+            closed += 1
+    logger.info(f"Limpieza SAP: sesiones cerradas: {closed}/{len(sessions)}.")
+    return closed > 0
+
+
 def extract_sap_report(base_path):
     logger.info("Iniciando extracción de reporte desde SAP...")
     
@@ -1441,13 +1554,21 @@ def extract_sap_report(base_path):
     sap_connection = os.getenv("SAP_CONNECTION")
     sap_client = os.getenv("SAP_CLIENT", "300")
     sap_lang = os.getenv("SAP_LANGUAGE", "EN")
+    session = None
     
     try:
         # Verificar y abrir SAP si es necesario
         if not ensure_sap_running():
             logger.error("No fue posible iniciar SAP Logon.")
             return False
-            
+
+        # Cerrar sesiones SAP huérfanas de corridas anteriores (p. ej. dejadas
+        # por un timeout) antes de abrir la conexión nueva.
+        try:
+            _cleanup_stale_sap_sessions()
+        except Exception as e:
+            logger.warning(f"No se pudo limpiar sesiones SAP previas: {e}")
+
         logger.info("Conectando a SAP GUI...")
         SapGuiAuto = win32com.client.GetObject("SAPGUI")
         application = SapGuiAuto.GetScriptingEngine
@@ -1528,14 +1649,8 @@ def extract_sap_report(base_path):
         
         # Hacer logout (mejor esfuerzo: un fallo aquí no debe invalidar una exportación exitosa)
         logger.info("Cerrando sesión en SAP...")
-        try:
-            session = _refresh_sap_session(session)
-            session.findById("wnd[0]/tbar[0]/btn[3]").press() # Back (F3)
-            session.findById("wnd[0]/tbar[0]/btn[3]").press() # Back (F3) again to home
-            session.findById("wnd[0]/tbar[0]/btn[15]").press() # Exit (Shift+F3)
-            session.findById("wnd[1]/usr/btnSPOP-OPTION1").press() # Yes to log off
-        except Exception as e:
-            logger.warning(f"No se pudo cerrar la sesión de SAP correctamente: {e}")
+        if not _logout_sap_session(session, timeout=20):
+            logger.warning("No se pudo cerrar la sesión de SAP correctamente.")
         
         # SAP GUI debe quedar ABIERTO siempre (requisito del servidor): ya se
         # hizo logout limpio de la sesión SAP y NO se mata saplogon.exe, para
@@ -1548,6 +1663,13 @@ def extract_sap_report(base_path):
 
     except Exception as e:
         logger.error(f"Error en automatización SAP: {str(e)}")
+        # Intentar cerrar (logoff) la sesión SAP que quedó abierta en la
+        # transacción para no dejar la siguiente corrida con sesiones colgadas.
+        try:
+            if session is not None:
+                _logout_sap_session(session, timeout=15)
+        except Exception as logout_err:
+            logger.warning(f"No se pudo cerrar la sesión SAP tras el error: {logout_err}")
         # No se mata saplogon.exe: la premisa es que SAP GUI quede abierto en el
         # servidor. Un fallo de login/exportación no debe tumbar la aplicación.
         logger.warning("SAP Logon se deja abierto; no se cierra el proceso saplogon.exe.")
@@ -2130,6 +2252,16 @@ def extract_sap_report_safe(base_path):
     script = os.path.abspath(__file__)
     cmd = [sys.executable, script, "--sap-extract-only", "--path", base_path]
 
+    def _cleanup_sap_sessions_after_failure():
+        # Si el hijo murió por timeout o error, puede haber dejado la sesión
+        # SAP abierta en la transacción. Se cierra (logoff) en otro hijo con
+        # timeout corto, sin cerrar SAP Logon.
+        cleanup_cmd = [sys.executable, script, "--sap-cleanup-only", "--path", base_path]
+        try:
+            subprocess.run(cleanup_cmd, cwd=BASE_DIR, timeout=45)
+        except Exception as e:
+            logger.warning(f"Limpieza de sesiones SAP tras fallo no completó: {e}")
+
     # Si SAP GUI no está abierto, ni siquiera se lanza el hijo: salida rápida.
     if not _sapgui_object_ready():
         ensure_sap_running()  # deja el warning explícito en el log
@@ -2145,6 +2277,7 @@ def extract_sap_report_safe(base_path):
             f"La extracción SAP excedió el tiempo máximo de {timeout} s y fue "
             f"terminada. Se continúa de inmediato con el proceso de Wells Fargo."
         )
+        _cleanup_sap_sessions_after_failure()
         return False
     except Exception as e:
         logger.error(
@@ -2159,6 +2292,7 @@ def extract_sap_report_safe(base_path):
         f"La extracción SAP terminó con código {result.returncode}. "
         f"Se continúa con el proceso de Wells Fargo."
     )
+    _cleanup_sap_sessions_after_failure()
     return False
 
 def process_wells_fargo_files(base_path):
@@ -2526,6 +2660,11 @@ def main():
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--sap-cleanup-only",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
 
     setup_logging()
@@ -2538,6 +2677,12 @@ def main():
             logger.exception("Error no controlado en extracción SAP (proceso hijo).")
             ok = False
         sys.exit(0 if ok else 1)
+    if args.sap_cleanup_only:
+        try:
+            _cleanup_stale_sap_sessions()
+        except Exception:
+            logger.exception("Error no controlado en limpieza de sesiones SAP.")
+        sys.exit(0)
     try:
         success = process_wells_fargo_files(args.path)
     except Exception:
