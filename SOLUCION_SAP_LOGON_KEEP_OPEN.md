@@ -269,6 +269,9 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=(Get-D
 - Cierre de Excel acotado: `_close_exported_excel_file` corre COM en hilo con timeout de 8 s
   (Excel + autosave/OneDrive pueden bloquear `book.Close`/`Quit` indefinidamente). En el
   diálogo de guardado se copia el archivo antes de intentar cerrar Excel/ventana.
+  Si Excel sigue vivo con el export abierto (`export.XLSX`, incluso con diálogos modales
+  de OneDrive/autosave como "Refresh Needed"), `_close_app_windows_for_file` fuerza el
+  cierre (`taskkill /F /PID`) solo del proceso EXCEL.EXE asociado a ese archivo.
 - Logout SAP acotado (`_logout_sap_session`, 20 s) también ante errores. Si el hijo de
   extracción muere por timeout/error, el proceso principal ejecuta
   `--sap-cleanup-only` (timeout 45 s) para hacer logoff de sesiones huérfanas de

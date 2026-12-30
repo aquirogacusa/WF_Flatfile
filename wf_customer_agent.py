@@ -1191,12 +1191,63 @@ def _close_exported_excel_file(file_path, timeout=8):
     if result:
         logger.info("Se cerró el Excel abierto automáticamente por SAP.")
 
+def _process_image_name(pid):
+    # Devuelve la ruta del ejecutable de un PID (Windows), o "" si no se puede.
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def _excel_pids_for_file(file_path):
+    # PIDs de Excel con ventanas abiertas que correspondan al archivo exportado
+    # (p. ej. "export.XLSX - Saving..." o "export.XLSX - Excel").
+    name = os.path.basename(file_path).lower()
+    default_name = "export.xlsx"
+    pids = set()
+
+    def enum_callback(hwnd, _):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip().lower()
+            if (name and name in title) or default_name in title:
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid and _process_image_name(pid).lower().endswith("excel.exe"):
+                    pids.add(pid)
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(enum_callback, None)
+    except Exception:
+        pass
+    return pids
+
+
 def _close_app_windows_for_file(file_path, timeout=12):
     # SAP abre automáticamente el archivo exportado con la aplicación asociada. En los
     # equipos sin Excel se abre con otra app (p. ej. Notepad) o aparece el diálogo
     # "Elegir una aplicación": se cierran esas ventanas para no dejar el archivo bloqueado.
     # También se cierran restos con el nombre por defecto "export.xlsx" que SAP usa si el
     # guardado no tomó la ruta indicada.
+    #
+    # Si es Excel y tiene un diálogo modal (autosave/OneDrive "Refresh Needed",
+    # "closing file", etc.) el WM_CLOSE no lo cierra; al agotar el tiempo se
+    # fuerza el cierre únicamente del proceso Excel que abrió el export.
     name = os.path.basename(file_path).lower()
     default_name = "export.xlsx"
     dialogo_claves = (
@@ -1209,8 +1260,11 @@ def _close_app_windows_for_file(file_path, timeout=12):
     )
     deadline = time.time() + timeout
     closed_titles = []
+    target_pids = set()
     while time.time() < deadline:
         matches = []
+        file_pids = _excel_pids_for_file(file_path)
+        target_pids |= file_pids
 
         def enum_callback(hwnd, _):
             try:
@@ -1240,9 +1294,41 @@ def _close_app_windows_for_file(file_path, timeout=12):
             except Exception:
                 pass
 
-        if closed_titles and not matches:
+        # Cerrar también los diálogos modales (p. ej. "Refresh Needed") de esos
+        # mismos procesos Excel enviándoles WM_CLOSE.
+        if file_pids:
+            def enum_pid_windows(hwnd, _):
+                try:
+                    if win32gui.IsWindowVisible(hwnd):
+                        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                        if pid in file_pids:
+                            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+                return True
+            try:
+                win32gui.EnumWindows(enum_pid_windows, None)
+            except Exception:
+                pass
+
+        if closed_titles and not matches and not file_pids:
             break
         time.sleep(0.5)
+
+    # Si el proceso Excel sigue vivo (diálogo modal/OneDrive), forzar cierre.
+    for pid in list(target_pids):
+        if _process_image_name(pid).lower().endswith("excel.exe"):
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(pid), "/T"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                logger.warning(
+                    f"Se forzó el cierre del proceso Excel (PID {pid}) que quedó "
+                    f"abierto con el archivo exportado."
+                )
+            except Exception as e:
+                logger.warning(f"No se pudo forzar el cierre de Excel (PID {pid}): {e}")
 
     if closed_titles:
         logger.info(f"Se cerró la ventana que abrió el archivo exportado: {closed_titles[0]!r}")
@@ -2252,6 +2338,13 @@ def extract_sap_report_safe(base_path):
     script = os.path.abspath(__file__)
     cmd = [sys.executable, script, "--sap-extract-only", "--path", base_path]
 
+    # Cerrar restos de Excel "export.XLSX" que hayan quedado abiertos de una
+    # corrida previa (autosave/OneDrive o un cierre forzado del proceso hijo).
+    try:
+        _close_app_windows_for_file("export.xlsx", timeout=2)
+    except Exception:
+        pass
+
     def _cleanup_sap_sessions_after_failure():
         # Si el hijo murió por timeout o error, puede haber dejado la sesión
         # SAP abierta en la transacción. Se cierra (logoff) en otro hijo con
@@ -2679,6 +2772,7 @@ def main():
         sys.exit(0 if ok else 1)
     if args.sap_cleanup_only:
         try:
+            _close_app_windows_for_file("export.xlsx", timeout=3)
             _cleanup_stale_sap_sessions()
         except Exception:
             logger.exception("Error no controlado en limpieza de sesiones SAP.")
