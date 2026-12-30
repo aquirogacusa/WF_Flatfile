@@ -248,3 +248,21 @@ tasklist /FI "IMAGENAME eq saplogon.exe"
 Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=(Get-Date).AddDays(-1)} |
   Where-Object { $_.Message -match 'saplogon' } | Select-Object -First 3 TimeCreated, Message
 ```
+
+---
+
+## 9. Cambio 2026-12-29: SAP GUI siempre abierto y ZIP diario garantizado
+
+- Se **deshabilitó** el lanzamiento automático de SAP GUI (`ensure_sap_running` ya no llama a
+  `_invoke_shortcut` / `os.startfile` / `Popen`). El requisito operativo pasa a ser dejar
+  SAP Logon abierto en el servidor; el agente solo abre conexión e inicia sesión.
+- Si el objeto COM `SAPGUI` no está disponible, `ensure_sap_running` retorna `False` de
+  inmediato (sin esperas ni reintentos).
+- La extracción SAP corre en un **proceso hijo** con timeout duro (`SAP_EXTRACT_TIMEOUT`,
+  default 900 s). Si se bloquea o excede el tiempo, se mata solo el hijo y el pipeline de
+  Wells Fargo continúa.
+- El agente ya **no mata SAP Logon** (`saplogon.exe`) ni al terminar con éxito ni ante error.
+- Si `Customers_SAP.xlsx` no existe, no se puede leer o está corrupto, **no se aborta**: el
+  CSV se procesa y el `Wells Fargo Bill File.zip` se genera igual (sin agregar clientes
+  faltantes de SAP). La extracción de clientes puede quedar desactualizada; la cartera no.
+- El ZIP se escribe de forma atómica (`.tmp` + `os.replace`).

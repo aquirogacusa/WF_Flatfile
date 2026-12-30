@@ -197,7 +197,7 @@ def _kill_stale_sap_logon():
     try:
         result = subprocess.run(
             ["taskkill", "/F", "/IM", "saplogon.exe"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, timeout=15,
         )
         if result.returncode == 0:
             logger.info("Limpieza: procesos saplogon.exe previos finalizados (sin objeto COM registrado).")
@@ -295,105 +295,114 @@ def _saplogon_process_running():
     try:
         result = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq saplogon.exe"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, timeout=15,
         )
         return "saplogon.exe" in (result.stdout or "").lower()
     except Exception:
         return None
 
 def ensure_sap_running(wait_seconds=45, max_launches=6):
-    # El objeto COM "SAPGUI" solo existe cuando SAP Logon esta abierto e
-    # inicializado en esta sesion. En produccion saplogon.exe puede crashear
-    # poco despues de arrancar (crash intermitente 0xc0000409, SAP GUI viejo
-    # sobre Windows 11 24H2 con EDR): si el proceso muere temprano se relanza
-    # de inmediato hasta max_launches veces.
+    # Requisito operativo: en el servidor SAP GUI se deja ABIERTO siempre
+    # (SAP Logon en el escritorio, sin sesion iniciada). El agente solo abre
+    # la conexion e inicia sesion con usuario/password.
+    #
+    # El lanzamiento automatico de saplogon.exe / accesos directos queda
+    # DESHABILITADO. Antes se usaba Shell.Application -> InvokeVerb("open"),
+    # una llamada COM sincrona sin timeout que, con la sesion RDP desconectada
+    # o bloqueada, quedaba esperando indefinidamente y congelaba todo el
+    # pipeline (incluido el ZIP de Wells Fargo).
+    #
+    # Si SAP GUI no esta abierto se retorna False de inmediato (sin esperas ni
+    # reintentos) para que el proceso continue con la generacion del ZIP.
     if _sapgui_object_ready():
         return True
 
-    logger.info("SAP Logon no está abierto. Intentando iniciarlo automáticamente...")
-
-    # Objetivos en orden de preferencia: primero los accesos directos (simulan
-    # el doble click real que si funciona en produccion), luego los exe directos.
-    shortcuts = _sap_logon_shortcuts()
-    candidates = _sap_logon_candidates()
-    targets = [("lnk", p) for p in shortcuts] + [("exe", p) for p in candidates]
-
-    if not targets:
-        logger.error(
-            "No se pudo encontrar el ejecutable saplogon.exe ni accesos directos "
-            "(configure SAP_LOGON_PATH / SAP_LOGON_LNK en .env)."
-        )
-        return False
-    for kind, path in targets:
-        logger.info(f"Objetivo SAP Logon disponible ({kind}): {path}")
-
-    for idx, (kind, path) in enumerate(targets):
-        attempts = max_launches if idx == 0 else 2
-        for launch in range(1, attempts + 1):
-            _kill_stale_sap_logon()
-            launched_via = None
-            try:
-                if kind == "lnk":
-                    # Doble click simulado sobre el acceso directo del escritorio
-                    try:
-                        _invoke_shortcut(path)
-                        launched_via = "InvokeVerb('open') sobre acceso directo (doble click simulado)"
-                    except Exception:
-                        os.startfile(path)
-                        launched_via = "os.startfile sobre acceso directo"
-                else:
-                    try:
-                        os.startfile(path)
-                        launched_via = "os.startfile (ShellExecute)"
-                    except Exception:
-                        subprocess.Popen([path], cwd=os.path.dirname(path))
-                        launched_via = "subprocess.Popen"
-            except Exception as e:
-                logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
-                break
-
-            logger.info(
-                f"Abriendo SAP Logon (intento {launch}/{attempts}, {path}, via {launched_via}). "
-                f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
-            )
-            deadline = time.time() + wait_seconds
-            died_early = False
-            while time.time() < deadline:
-                time.sleep(2) # Esperar a que SAP inicie y registre los objetos COM
-                if _sapgui_object_ready():
-                    time.sleep(2) # Margen extra tras el primer registro del objeto COM
-                    logger.info(f"SAP Logon disponible ({path}, objeto COM 'SAPGUI' registrado).")
-                    return True
-                running = _saplogon_process_running()
-                if running is False:
-                    # Crash temprano conocido (proceso vivo NO): relanzar de
-                    # inmediato en lugar de agotar la espera completa.
-                    logger.warning(
-                        f"Intento {launch}: saplogon.exe murió tras el lanzamiento "
-                        f"(crash de SAP GUI). Relanzando de inmediato..."
-                    )
-                    died_early = True
-                    break
-            if died_early:
-                continue
-            running = _saplogon_process_running()
-            state = {True: "SI", False: "NO", None: "?"}[running]
-            logger.warning(
-                f"SAP Logon ({path}) no registró el objeto COM 'SAPGUI' "
-                f"después de {wait_seconds} segundos (proceso vivo: {state})."
-            )
-            if running is False:
-                continue
-            break # Vivo pero sin COM: relanzar no suele ayudar, probar siguiente instalacion
-
-    _kill_stale_sap_logon() # No dejar procesos colgados tras el ultimo intento
-    logger.error(
-        f"SAP Logon no quedó disponible tras agotar los lanzamientos (accesos directos y exe) "
-        f"con limpieza de procesos. Causa probable documentada: crash de SAP GUI "
-        f"(0xc0000409) en Windows 11 24H2 - ver SAP Note 3595651; requiere "
-        f"actualizacion de SAP GUI o gestion del EDR por TI."
+    logger.warning(
+        "SAP GUI no está abierto (objeto COM 'SAPGUI' no disponible). "
+        "No se intenta iniciarlo automáticamente: el requisito es dejar SAP GUI "
+        "abierto en el servidor. Se omite la extracción de SAP y se continúa "
+        "de inmediato con el proceso de Wells Fargo."
     )
     return False
+
+    # ===== LANZAMIENTO AUTOMATICO DE SAP GUI DESHABILITADO =====
+    # Se conserva el codigo anterior como referencia por si algun dia se
+    # vuelve a habilitar (con timeout obligatorio en la llamada al Shell).
+    #
+    # shortcuts = _sap_logon_shortcuts()
+    # candidates = _sap_logon_candidates()
+    # targets = [("lnk", p) for p in shortcuts] + [("exe", p) for p in candidates]
+    #
+    # if not targets:
+    #     logger.error(
+    #         "No se pudo encontrar el ejecutable saplogon.exe ni accesos directos "
+    #         "(configure SAP_LOGON_PATH / SAP_LOGON_LNK en .env)."
+    #     )
+    #     return False
+    # for kind, path in targets:
+    #     logger.info(f"Objetivo SAP Logon disponible ({kind}): {path}")
+    #
+    # for idx, (kind, path) in enumerate(targets):
+    #     attempts = max_launches if idx == 0 else 2
+    #     for launch in range(1, attempts + 1):
+    #         _kill_stale_sap_logon()
+    #         launched_via = None
+    #         try:
+    #             if kind == "lnk":
+    #                 try:
+    #                     _invoke_shortcut(path)
+    #                     launched_via = "InvokeVerb('open') sobre acceso directo (doble click simulado)"
+    #                 except Exception:
+    #                     os.startfile(path)
+    #                     launched_via = "os.startfile sobre acceso directo"
+    #             else:
+    #                 try:
+    #                     os.startfile(path)
+    #                     launched_via = "os.startfile (ShellExecute)"
+    #                 except Exception:
+    #                     subprocess.Popen([path], cwd=os.path.dirname(path))
+    #                     launched_via = "subprocess.Popen"
+    #         except Exception as e:
+    #             logger.error(f"Error al intentar abrir SAP Logon ({path}): {e}")
+    #             break
+    #
+    #         logger.info(
+    #             f"Abriendo SAP Logon (intento {launch}/{attempts}, {path}, via {launched_via}). "
+    #             f"Esperando a que el sistema inicialice (hasta {wait_seconds} segundos)..."
+    #         )
+    #         deadline = time.time() + wait_seconds
+    #         died_early = False
+    #         while time.time() < deadline:
+    #             time.sleep(2)
+    #             if _sapgui_object_ready():
+    #                 time.sleep(2)
+    #                 logger.info(f"SAP Logon disponible ({path}, objeto COM 'SAPGUI' registrado).")
+    #                 return True
+    #             running = _saplogon_process_running()
+    #             if running is False:
+    #                 logger.warning(
+    #                     f"Intento {launch}: saplogon.exe murió tras el lanzamiento "
+    #                     f"(crash de SAP GUI). Relanzando de inmediato..."
+    #                 )
+    #                 died_early = True
+    #                 break
+    #         if died_early:
+    #             continue
+    #         running = _saplogon_process_running()
+    #         state = {True: "SI", False: "NO", None: "?"}[running]
+    #         logger.warning(
+    #             f"SAP Logon ({path}) no registró el objeto COM 'SAPGUI' "
+    #             f"después de {wait_seconds} segundos (proceso vivo: {state})."
+    #         )
+    #         if running is False:
+    #             continue
+    #         break
+    #
+    # _kill_stale_sap_logon()
+    # logger.error(
+    #     f"SAP Logon no quedó disponible tras agotar los lanzamientos..."
+    # )
+    # return False
 
 def _iter_sap_controls(component, max_depth=12):
     # Recorre recursivamente el arbol de controles de un componente de SAP GUI
@@ -1528,26 +1537,20 @@ def extract_sap_report(base_path):
         except Exception as e:
             logger.warning(f"No se pudo cerrar la sesión de SAP correctamente: {e}")
         
-        # Cerrar completamente SAP Logon, salvo SAP_KEEP_OPEN=true: con eso se
-        # deja SAP Logon abierto tras la extraccion exitosa (ya se hizo logout
-        # limpio) para que la proxima corrida no necesite lanzarlo de nuevo
-        # (util si el arrancar saplogon.exe es intermitente por el entorno).
-        if os.getenv("SAP_KEEP_OPEN", "false").strip().lower() in ("1", "true", "yes"):
-            logger.info("SAP_KEEP_OPEN=true: se deja SAP Logon abierto para la próxima ejecución.")
-        else:
-            logger.info("Cerrando aplicación SAP Logon...")
-            subprocess.run(["taskkill", "/F", "/IM", "saplogon.exe"], capture_output=True)
-        
+        # SAP GUI debe quedar ABIERTO siempre (requisito del servidor): ya se
+        # hizo logout limpio de la sesión SAP y NO se mata saplogon.exe, para
+        # que la próxima corrida solo tenga que iniciar sesión con usuario y
+        # contraseña (el agente ya no lanza SAP GUI automáticamente).
+        logger.info("Se deja SAP Logon abierto (solo se cerró la sesión SAP).")
+
         logger.info("Extracción completada.")
         return True
 
     except Exception as e:
         logger.error(f"Error en automatización SAP: {str(e)}")
-        # Evitar dejar una sesión de SAP abierta que bloquee la próxima ejecución
-        try:
-            subprocess.run(["taskkill", "/F", "/IM", "saplogon.exe"], capture_output=True)
-        except Exception:
-            pass
+        # No se mata saplogon.exe: la premisa es que SAP GUI quede abierto en el
+        # servidor. Un fallo de login/exportación no debe tumbar la aplicación.
+        logger.warning("SAP Logon se deja abierto; no se cierra el proceso saplogon.exe.")
         return False
 
 def _parse_quoted_concatenated_flatfile(csv_path, encoding):
@@ -2111,13 +2114,60 @@ def run_easyroute_upload(base_path):
     )
     return False
 
+def extract_sap_report_safe(base_path):
+    # Ejecuta la extracción SAP en un proceso hijo con timeout duro. Si SAP GUI
+    # no está abierto, si una llamada COM se bloquea (antivirus, diálogo modal,
+    # sesión RDP desconectada) o si el proceso excede SAP_EXTRACT_TIMEOUT
+    # (default 900 s), se mata solo el hijo y el pipeline de Wells Fargo
+    # continúa de inmediato para construir el ZIP diario de cartera.
+    try:
+        timeout = int(float(os.getenv("SAP_EXTRACT_TIMEOUT", "900")))
+    except (TypeError, ValueError):
+        timeout = 900
+    if timeout <= 0:
+        timeout = 900
+
+    script = os.path.abspath(__file__)
+    cmd = [sys.executable, script, "--sap-extract-only", "--path", base_path]
+
+    # Si SAP GUI no está abierto, ni siquiera se lanza el hijo: salida rápida.
+    if not _sapgui_object_ready():
+        ensure_sap_running()  # deja el warning explícito en el log
+        return False
+
+    logger.info(
+        f"Lanzando extracción SAP en proceso separado (timeout {timeout} s)..."
+    )
+    try:
+        result = subprocess.run(cmd, cwd=BASE_DIR, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.error(
+            f"La extracción SAP excedió el tiempo máximo de {timeout} s y fue "
+            f"terminada. Se continúa de inmediato con el proceso de Wells Fargo."
+        )
+        return False
+    except Exception as e:
+        logger.error(
+            f"No se pudo ejecutar la extracción SAP en proceso separado: {e}. "
+            f"Se continúa con el proceso de Wells Fargo."
+        )
+        return False
+
+    if result.returncode == 0:
+        return True
+    logger.warning(
+        f"La extracción SAP terminó con código {result.returncode}. "
+        f"Se continúa con el proceso de Wells Fargo."
+    )
+    return False
+
 def process_wells_fargo_files(base_path):
     logger.info("=" * 70)
     logger.info(f"Inicio de ejecución - {AGENT_NAME}")
     logger.info(f"Carpeta de datos: {os.path.abspath(base_path)}")
 
-    # 1. Ejecutar extracción de SAP
-    sap_extraction_ok = extract_sap_report(base_path)
+    # 1. Ejecutar extracción de SAP (nunca bloquea el resto del pipeline)
+    sap_extraction_ok = extract_sap_report_safe(base_path)
     if not sap_extraction_ok:
         logger.warning("La extracción desde SAP no finalizó correctamente; se continuará con el archivo Customers_SAP.xlsx existente si está disponible.")
         send_notification_email(
@@ -2218,8 +2268,8 @@ def process_wells_fargo_files(base_path):
         )
         return False
 
-    # 3. Leer archivos
-    logger.info(f"Leyendo archivo de SAP {sap_filename}...")
+    # 3. Localizar archivo(s) de SAP
+    logger.info(f"Buscando archivo de SAP {sap_filename}...")
     if not os.path.isfile(sap_path):
         # Los Customers_SAP*.xlsx ya se copiaron a SOURCE_FOLDER: usar esa copia
         # como respaldo (en DATA_PATH pudieron haberse limpiado en una corrida anterior).
@@ -2228,9 +2278,8 @@ def process_wells_fargo_files(base_path):
         if os.path.isfile(alt_path):
             logger.info(f"Usando copia de {sap_filename} en la carpeta de transformación: {alt_path}")
             sap_path = alt_path
-    if not os.path.exists(sap_path):
-        notify_failure("lectura del archivo de SAP", f"No se encontró el archivo {sap_path}. Verifica que SAP exportó correctamente.")
-        return False
+    # Si no existe Customers_SAP.xlsx NO se aborta: el ZIP de cartera es
+    # obligatorio a diario y se genera sin agregar clientes faltantes.
 
     # 3.1 CONTINGENCIA: el archivo de entrada viene vacío (solo encabezado) por falla en la recarga de SAP BO.
     # No se puede enviar un archivo vacío a Wells Fargo: se anula el proceso y se alerta por correo.
@@ -2271,58 +2320,94 @@ def process_wells_fargo_files(base_path):
     # Leer Excel exportado de SAP (List > Export > Spreadsheet)
     # El layout del reporte ALV puede cambiar de orden: se localiza dinámicamente la fila
     # de encabezados y se toman únicamente las columnas necesarias por nombre.
+    # IMPORTANTE: si el archivo de SAP no existe, no se puede leer o no trae las
+    # columnas esperadas, NO se aborta el proceso. El ZIP de cartera es
+    # obligatorio a diario; simplemente se genera sin agregar clientes faltantes
+    # (la extracción de clientes puede sobrevivir con datos de días anteriores).
     required_columns = ['Customer', 'Name 1', 'Terms Paym']
-    try:
-        df_sap_raw = read_sap_report_excel(sap_path, required_columns)
-    except Exception as e:
-        notify_failure("lectura del archivo de SAP", f"Error leyendo el archivo {sap_filename}: {e}")
-        return False
-
-    if df_sap_raw is None:
-        notify_failure(
-            "lectura del archivo de SAP",
-            f"No se encontraron las columnas {', '.join(required_columns)} en {sap_filename}. "
-            f"Verifique que el layout del reporte en SAP conserve estos encabezados.",
+    df_sap_raw = None
+    sap_data_error = None
+    if not os.path.exists(sap_path):
+        sap_data_error = (
+            f"No se encontró el archivo {sap_filename} en {base_path} "
+            f"ni en la carpeta de transformación."
         )
-        return False
+        logger.warning(
+            f"{sap_data_error} Se generará el ZIP sin agregar clientes faltantes de SAP."
+        )
+    else:
+        logger.info(f"Leyendo archivo de SAP {sap_path}...")
+        try:
+            df_sap_raw = read_sap_report_excel(sap_path, required_columns)
+        except Exception as e:
+            sap_data_error = f"Error leyendo el archivo {sap_path}: {e}"
+            logger.error(
+                f"{sap_data_error} Se continúa sin agregar clientes faltantes de SAP."
+            )
+        else:
+            if df_sap_raw is None:
+                sap_data_error = (
+                    f"No se encontraron las columnas {', '.join(required_columns)} "
+                    f"en {sap_filename}."
+                )
+                logger.error(
+                    f"{sap_data_error} Se continúa sin agregar clientes faltantes de SAP."
+                )
+
+    if sap_data_error and sap_extraction_ok:
+        send_notification_email(
+            f"[ALERTA] {AGENT_NAME} - no se pudo usar Customers_SAP.xlsx",
+            f"{sap_data_error}\n\n"
+            f"Fecha/hora: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Carpeta de datos: {os.path.abspath(base_path)}\n\n"
+            f"El ZIP de Wells Fargo se generó igualmente, sin agregar clientes "
+            f"faltantes de SAP.\n"
+        )
 
     # 4. Procesar y filtrar datos de SAP
-    # Se toman solo las columnas necesarias, sin importar su posición en el layout
-    df_sap = df_sap_raw[required_columns].copy()
-    df_sap.columns = ['Customer_SAP', 'Name 1', 'Terms of payment']
-    
-    # Convertir a string
-    df_sap['Customer_SAP'] = df_sap['Customer_SAP'].astype(str)
-    df_sap['Terms of payment'] = df_sap['Terms of payment'].astype(str)
-    
-    # Remover los 2 ceros a la izquierda del código (si tiene 10 caracteres y empieza con 00)
-    def clean_customer_code(code):
-        code = str(code).strip()
-        # En caso de que se haya leído como float "0010380463.0"
-        if code.endswith('.0'):
-            code = code[:-2]
+    missing_customers = pd.DataFrame()
+    if df_sap_raw is not None:
+        # Se toman solo las columnas necesarias, sin importar su posición en el layout
+        df_sap = df_sap_raw[required_columns].copy()
+        df_sap.columns = ['Customer_SAP', 'Name 1', 'Terms of payment']
 
-        # Excel puede exportar el código como número y perder los ceros a la izquierda:
-        # se restituye el relleno estándar de SAP (10 caracteres)
-        if code.isdigit() and len(code) < 10:
-            code = code.zfill(10)
+        # Convertir a string
+        df_sap['Customer_SAP'] = df_sap['Customer_SAP'].astype(str)
+        df_sap['Terms of payment'] = df_sap['Terms of payment'].astype(str)
 
-        # Eliminar 2 ceros a la izquierda
-        if len(code) == 10 and code.startswith('00'):
-            return code[2:]
-        return code
-        
-    df_sap['Clean_Customer'] = df_sap['Customer_SAP'].apply(clean_customer_code)
-    
-    # 5. Identificar clientes faltantes
-    # Llave CSV: Auth (segunda columna)
-    # Llave SAP: Clean_Customer
-    csv_auth_list = set(
-        a for a in df_csv['Auth'].dropna().unique() if str(a).strip() != ""
-    )
-    
-    # Obtener todos los clientes de SAP que no estén en el CSV y eliminar duplicados
-    missing_customers = df_sap[~df_sap['Clean_Customer'].isin(csv_auth_list)].drop_duplicates(subset=['Clean_Customer'])
+        # Remover los 2 ceros a la izquierda del código (si tiene 10 caracteres y empieza con 00)
+        def clean_customer_code(code):
+            code = str(code).strip()
+            # En caso de que se haya leído como float "0010380463.0"
+            if code.endswith('.0'):
+                code = code[:-2]
+
+            # Excel puede exportar el código como número y perder los ceros a la izquierda:
+            # se restituye el relleno estándar de SAP (10 caracteres)
+            if code.isdigit() and len(code) < 10:
+                code = code.zfill(10)
+
+            # Eliminar 2 ceros a la izquierda
+            if len(code) == 10 and code.startswith('00'):
+                return code[2:]
+            return code
+
+        df_sap['Clean_Customer'] = df_sap['Customer_SAP'].apply(clean_customer_code)
+
+        # 5. Identificar clientes faltantes
+        # Llave CSV: Auth (segunda columna)
+        # Llave SAP: Clean_Customer
+        csv_auth_list = set(
+            a for a in df_csv['Auth'].dropna().unique() if str(a).strip() != ""
+        )
+
+        # Obtener todos los clientes de SAP que no estén en el CSV y eliminar duplicados
+        missing_customers = df_sap[~df_sap['Clean_Customer'].isin(csv_auth_list)].drop_duplicates(subset=['Clean_Customer'])
+    else:
+        logger.warning(
+            "Sin Customers_SAP utilizable: no se agregan clientes faltantes; "
+            "el CSV y el ZIP de Wells Fargo se generan igualmente."
+        )
     
     if missing_customers.empty:
         logger.info("No se encontraron clientes faltantes en SAP.")
@@ -2366,10 +2451,22 @@ def process_wells_fargo_files(base_path):
     except FileNotFoundError:
         pass
 
-    # Crear nuevo zip con el CSV actualizado
-    logger.info(f"Creando {output_zip_path}...")
-    with zipfile.ZipFile(output_zip_path, 'w', zipfile.ZIP_DEFLATED) as zip_new:
-        zip_new.write(temp_csv_path, arcname=csv_filename)
+    # Crear nuevo zip con el CSV actualizado (escritura atómica: primero a un
+    # temporal y luego reemplazo, para no dejar un ZIP corrupto si algo falla)
+    tmp_output_zip = output_zip_path + ".tmp"
+    try:
+        logger.info(f"Creando {output_zip_path}...")
+        with zipfile.ZipFile(tmp_output_zip, 'w', zipfile.ZIP_DEFLATED) as zip_new:
+            zip_new.write(temp_csv_path, arcname=csv_filename)
+        os.replace(tmp_output_zip, output_zip_path)
+        logger.info(f"ZIP creado: {output_zip_path}")
+    except Exception:
+        try:
+            if os.path.exists(tmp_output_zip):
+                os.remove(tmp_output_zip)
+        except Exception:
+            pass
+        raise
 
     # Eliminar el CSV temporal
     try:
@@ -2386,13 +2483,20 @@ def process_wells_fargo_files(base_path):
     send_success = os.getenv("SUCCESS_NOTIFICATION", "true").strip().lower() in ("1", "true", "yes")
     if send_success:
         total_cartera = pd.to_numeric(df_csv["Amount Due"], errors="coerce").sum()
-        stale_note = (
-            "ATENCIÓN: la extracción de SAP falló en esta corrida; el ZIP se generó "
-            "con el archivo Customers_SAP.xlsx más reciente disponible (puede ser "
-            "de una fecha anterior). No se generaron Maestro Clientes ni Upload "
-            "EasyRoute.\n\n"
-            if not sap_extraction_ok else ""
-        )
+        if not sap_extraction_ok:
+            stale_note = (
+                "ATENCIÓN: la extracción de SAP falló en esta corrida; el ZIP se generó "
+                "con el archivo Customers_SAP.xlsx más reciente disponible (puede ser "
+                "de una fecha anterior). No se generaron Maestro Clientes ni Upload "
+                "EasyRoute.\n\n"
+            )
+        elif sap_data_error:
+            stale_note = (
+                "ATENCIÓN: la extracción de SAP terminó pero Customers_SAP.xlsx no se "
+                "pudo usar; el ZIP se generó sin agregar clientes faltantes de SAP.\n\n"
+            )
+        else:
+            stale_note = ""
         success_body = (
             f"Resumen ejecutivo - {AGENT_NAME}\n\n"
             f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
@@ -2417,9 +2521,23 @@ def main():
         default=os.getenv("DATA_PATH", "."),
         help="Ruta donde se encuentran los archivos",
     )
+    parser.add_argument(
+        "--sap-extract-only",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
-    
+
     setup_logging()
+    if args.sap_extract_only:
+        # Modo hijo: ejecuta solo la extracción SAP. El proceso principal lo
+        # lanza con timeout para que un bloqueo de SAP nunca congele el ZIP.
+        try:
+            ok = extract_sap_report(args.path)
+        except Exception:
+            logger.exception("Error no controlado en extracción SAP (proceso hijo).")
+            ok = False
+        sys.exit(0 if ok else 1)
     try:
         success = process_wells_fargo_files(args.path)
     except Exception:
